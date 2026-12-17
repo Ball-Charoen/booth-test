@@ -49,6 +49,7 @@
   button:disabled { opacity: .35; }
   button.primary { background: var(--accent); color: #fff; font-size: 20px; padding: 0 28px; }
   button.capture { background: var(--good); color: #000; font-size: 20px; padding: 0 36px; }
+  button.danger { background: var(--bad); color: #fff; font-size: 20px; padding: 0 36px; }
   button[aria-pressed="true"] { background: var(--warn); color: #000; }
   select {
     min-height: var(--btn-h); flex: 1 1 260px; min-width: 0; padding: 0 44px 0 14px;
@@ -75,7 +76,27 @@
   }
   .placeholder.error { color: var(--bad); }
 
-  /* ===== CAPTURED PHOTO VIEW (covers the preview) ===== */
+  /* ===== COUNTDOWN OVER THE PREVIEW ===== */
+  .countdown {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 16px; pointer-events: none;
+  }
+  .countdown .step {
+    background: rgba(0,0,0,.6); padding: 10px 22px; border-radius: 999px;
+    font-size: 26px; font-weight: 700;
+  }
+  .countdown .number {
+    font-size: min(42vh, 42vw); line-height: 1; font-weight: 800; color: #fff;
+    text-shadow: 0 0 30px rgba(0,0,0,.8), 0 0 4px #000;
+    font-variant-numeric: tabular-nums;
+  }
+  .countdown button { pointer-events: auto; }
+  /* White flash when a photo is taken */
+  .flash { position: absolute; inset: 0; background: #fff; opacity: 0; pointer-events: none; }
+  .flash.go { animation: flash .45s ease-out; }
+  @keyframes flash { from { opacity: .9; } to { opacity: 0; } }
+
+  /* ===== FINISHED PICTURE VIEW (covers the preview) ===== */
   .shot {
     position: absolute; inset: 0; background: rgba(0,0,0,.94);
     display: none; flex-direction: column; align-items: center; gap: 12px; padding: 16px;
@@ -116,17 +137,25 @@
   <button id="captureBtn" class="capture" disabled>Capture</button>
 </header>
 
-<!-- Live preview, info box, and the captured-photo view -->
+<!-- Live preview, info box, countdown, and the finished-picture view -->
 <main class="stage">
   <video id="preview" autoplay playsinline muted></video>
   <div id="placeholder" class="placeholder">Tap “Start camera”.<br>Safari will then ask for camera permission.</div>
   <div id="info" class="readout" hidden></div>
 
-  <section id="shot" class="shot" aria-label="Captured photo">
-    <img id="shotImg" alt="Captured still photo">
+  <div id="countdown" class="countdown" hidden>
+    <div id="countStep" class="step"></div>
+    <div id="countNumber" class="number"></div>
+    <button id="cancelBtn" class="danger">Cancel</button>
+  </div>
+  <div id="flash" class="flash"></div>
+
+  <section id="shot" class="shot" aria-label="Finished picture">
+    <img id="shotImg" alt="Finished photo collage">
     <div id="shotMeta" class="meta"></div>
     <div class="row">
       <button id="downloadBtn" class="primary">Download JPEG</button>
+      <button id="retakeBtn" class="capture">Retake</button>
       <button id="closeShotBtn">Close</button>
     </div>
   </section>
@@ -147,9 +176,15 @@
 /*
   PRIVACY NOTE
   This page never uploads, sends or stores any image. Photos live only in the
-  browser's memory until you close them or leave the page. There are no
-  external scripts, fonts, analytics or network requests of any kind.
+  browser's memory until you close them or leave the page. The only file it
+  loads is its own template picture (template.webp) from the same website.
 */
+
+// ===== 0. SETTINGS YOU CAN CHANGE =====
+const COUNTDOWN_SECONDS = 5;      // countdown before each photo
+const PAUSE_BETWEEN_MS = 1500;    // short break after each photo
+const TEMPLATE_URL = 'template.webp'; // the frame; its black boxes are the photo spots
+const MAX_OUTPUT_SIDE = 4000;     // the finished picture's long side, in pixels (at most)
 
 // ===== 1. GRAB THE PARTS OF THE PAGE WE WILL CONTROL =====
 const $ = (id) => document.getElementById(id);
@@ -157,8 +192,10 @@ const ui = {
   start: $('startBtn'), stop: $('stopBtn'), select: $('cameraSelect'),
   mirror: $('mirrorBtn'), capture: $('captureBtn'), video: $('preview'),
   placeholder: $('placeholder'), info: $('info'), httpsWarning: $('httpsWarning'),
+  countdown: $('countdown'), countStep: $('countStep'), countNumber: $('countNumber'),
+  cancel: $('cancelBtn'), flash: $('flash'),
   shot: $('shot'), shotImg: $('shotImg'), shotMeta: $('shotMeta'),
-  download: $('downloadBtn'), closeShot: $('closeShotBtn'),
+  download: $('downloadBtn'), retake: $('retakeBtn'), closeShot: $('closeShotBtn'),
   log: $('log'), copyLog: $('copyLogBtn'),
 };
 
@@ -166,12 +203,15 @@ const ui = {
 let stream = null;        // the live camera feed
 let track = null;         // the video part of that feed
 let startCounter = 0;     // helps ignore an old request if you switch cameras quickly
-let photoUrl = null;      // in-memory address of the last captured photo
+let photoUrl = null;      // in-memory address of the finished picture
 let photoName = '';       // file name used when downloading
 let frameCount = 0;       // frames counted in the last second (measured FPS)
 let measuredFps = null;
 let frameCounterId = 0;
 let lastSize = '';        // last known picture size, to spot changes
+let session = null;       // the photo session in progress (countdown + shots)
+// The template: its picture with the black boxes cut out, and where those boxes are
+const template = { ready: false, width: 0, height: 0, frame: null, slots: [] };
 
 // ===== 3. THE LOG: WRITES A TIME-STAMPED LINE TO THE PANEL =====
 function log(message, level = 'info') {
@@ -194,7 +234,7 @@ const ERROR_HINTS = {
   NotReadableError: 'The camera exists but could not be opened. Another app or tab may be using it, or the camera is not streaming yet.',
   OverconstrainedError: 'The camera cannot provide the requested settings.',
   AbortError: 'Starting the camera was interrupted. Try again.',
-  SecurityError: 'Camera blocked for security reasons. The page must be opened over HTTPS.',
+  SecurityError: 'Blocked for security reasons. The page must be opened over HTTPS from its website.',
   TypeError: 'The request was rejected (often because the page is not on HTTPS).',
 };
 
@@ -209,6 +249,8 @@ function logError(context, error) {
 
 // Shortens long IDs so the log stays readable
 const shortId = (id) => (id ? id.slice(0, 8) + '…' : '(none)');
+// Waits a number of milliseconds
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ===== 4. CHECK THE BROWSER CAN USE CAMERAS AT ALL (needs HTTPS) =====
 log(`Page loaded. Address: ${location.href.slice(0, 100)}`);
@@ -226,12 +268,107 @@ if (!cameraApiAvailable) {
   log('navigator.mediaDevices is undefined: the page must be opened over HTTPS.', 'err');
 }
 
-// ===== 5. SMALL HELPERS FOR THE SCREEN =====
+// ===== 5. LOAD THE TEMPLATE AND FIND ITS BLACK PHOTO BOXES =====
+// The page looks for large, solid black areas in the template. Each one becomes
+// a photo spot, filled top to bottom. Those areas are made see-through so the
+// photo shows through with the template's own rounded corners.
+async function loadTemplate() {
+  try {
+    const img = new Image();
+    img.src = TEMPLATE_URL;
+    await img.decode();
+    const w = img.naturalWidth, h = img.naturalHeight;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0);
+    const pixels = ctx.getImageData(0, 0, w, h);
+    const d = pixels.data;
+
+    // Mark every dark pixel
+    const dark = new Uint8Array(w * h);
+    for (let i = 0, p = 0; i < dark.length; i++, p += 4) {
+      const lum = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+      dark[i] = d[p + 3] > 128 && lum < 60 ? 1 : 0;
+    }
+
+    // Group touching dark pixels into areas; keep the big, box-shaped ones
+    const seen = new Uint8Array(w * h);
+    const stack = new Int32Array(w * h);
+    const slots = [];
+    for (let start = 0; start < dark.length; start++) {
+      if (!dark[start] || seen[start]) continue;
+      let top = 0, count = 0;
+      let minX = w, maxX = 0, minY = h, maxY = 0;
+      stack[top++] = start;
+      seen[start] = 1;
+      while (top) {
+        const i = stack[--top];
+        const x = i % w, y = (i - x) / w;
+        count++;
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (x > 0 && dark[i - 1] && !seen[i - 1]) { seen[i - 1] = 1; stack[top++] = i - 1; }
+        if (x < w - 1 && dark[i + 1] && !seen[i + 1]) { seen[i + 1] = 1; stack[top++] = i + 1; }
+        if (y > 0 && dark[i - w] && !seen[i - w]) { seen[i - w] = 1; stack[top++] = i - w; }
+        if (y < h - 1 && dark[i + w] && !seen[i + w]) { seen[i + w] = 1; stack[top++] = i + w; }
+      }
+      const boxW = maxX - minX + 1, boxH = maxY - minY + 1;
+      if (count > 0.02 * w * h && count / (boxW * boxH) > 0.8) {
+        slots.push({ x: minX, y: minY, w: boxW, h: boxH });
+      }
+    }
+    // Order the spots top to bottom (then left to right)
+    slots.sort((a, b) => (Math.abs(a.y - b.y) > 20 ? a.y - b.y : a.x - b.x));
+
+    // Make the boxes see-through, with soft edges so the corners stay smooth.
+    // Edge pixels take the colour of the card around the box (no grey outline).
+    const PAD = 4;
+    for (const s of slots) {
+      const cx = Math.round(s.x + s.w / 2), cy = Math.max(0, s.y - PAD - 4);
+      const c = (cy * w + cx) * 4;
+      const card = [d[c], d[c + 1], d[c + 2]];
+      for (let y = Math.max(0, s.y - PAD); y < Math.min(h, s.y + s.h + PAD); y++) {
+        for (let x = Math.max(0, s.x - PAD); x < Math.min(w, s.x + s.w + PAD); x++) {
+          const p = (y * w + x) * 4;
+          const lum = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+          const alpha = lum <= 60 ? 0 : lum >= 160 ? 255 : Math.round(((lum - 60) / 100) * 255);
+          d[p + 3] = Math.min(d[p + 3], alpha);
+          if (alpha < 255) { d[p] = card[0]; d[p + 1] = card[1]; d[p + 2] = card[2]; }
+        }
+      }
+    }
+    ctx.putImageData(pixels, 0, 0);
+
+    Object.assign(template, { ready: slots.length > 0, width: w, height: h, frame: canvas, slots });
+    if (slots.length) {
+      log(`Template loaded: ${w}x${h} px, ${slots.length} photo spot(s): ` +
+        slots.map((s, i) => `#${i + 1} ${s.w}x${s.h} at (${s.x},${s.y})`).join(', '), 'ok');
+    } else {
+      log('Template loaded, but no black photo boxes were found. Capture will take a single photo.', 'warn');
+    }
+  } catch (e) {
+    logError(`Could not load the template "${TEMPLATE_URL}" (Capture will take a single photo)`, e);
+  }
+  updateCaptureLabel();
+}
+loadTemplate();
+
+// ===== 6. SMALL HELPERS FOR THE SCREEN =====
 function showPlaceholder(text, isError = false) {
   ui.placeholder.innerHTML = '';
   ui.placeholder.textContent = text;
   ui.placeholder.classList.toggle('error', isError);
   ui.placeholder.hidden = false;
+}
+
+function photosPerSession() {
+  return template.ready ? template.slots.length : 1;
+}
+function updateCaptureLabel() {
+  const n = photosPerSession();
+  ui.capture.textContent = n > 1 ? `Capture (${n} photos)` : 'Capture';
 }
 
 // Turns buttons on/off depending on whether the camera is running
@@ -241,6 +378,16 @@ function setRunning(running) {
   ui.start.textContent = running ? 'Restart camera' : 'Start camera';
   ui.info.hidden = !running;
   if (running) ui.placeholder.hidden = true;
+}
+
+// While a photo session runs, lock the toolbar so nothing interrupts it
+function setSessionLock(locked) {
+  ui.start.disabled = locked || !cameraApiAvailable;
+  ui.stop.disabled = locked || !stream;
+  ui.select.disabled = locked || !ui.select.options[0] || !ui.select.options[0].value;
+  ui.capture.disabled = locked || !stream;
+  ui.countdown.hidden = !locked;
+  ui.info.hidden = locked || !track; // hide the camera info box during the countdown
 }
 
 // Updates the info box over the preview
@@ -255,7 +402,7 @@ function updateInfo() {
     `Measured: ${measuredFps === null ? '…' : measuredFps + ' fps'}`;
 }
 
-// ===== 6. MEASURED FRAME RATE (counts real frames shown each second) =====
+// ===== 7. MEASURED FRAME RATE (counts real frames shown each second) =====
 function startFrameCounter() {
   if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return;
   const myId = ++frameCounterId;
@@ -273,7 +420,7 @@ setInterval(() => {
   updateInfo();
 }, 1000);
 
-// ===== 7. LIST ALL CAMERAS IN THE DROP-DOWN =====
+// ===== 8. LIST ALL CAMERAS IN THE DROP-DOWN =====
 async function refreshCameraList(selectedId) {
   let cameras;
   try {
@@ -298,7 +445,7 @@ async function refreshCameraList(selectedId) {
     const match = cameras.find((d) => d.label && d.label === track.label);
     if (match) ui.select.value = match.deviceId;
   }
-  ui.select.disabled = cameras.length === 0;
+  ui.select.disabled = cameras.length === 0 || !!session;
 
   // Point out anything that is not one of the iPad's own cameras
   const builtIn = /front|back|rear|ultra wide|telephoto|desk view|facetime/i;
@@ -310,7 +457,7 @@ async function refreshCameraList(selectedId) {
   }
 }
 
-// ===== 8. START THE CAMERA (with fall-back if 1920x1080 is not possible) =====
+// ===== 9. START THE CAMERA (with fall-back if 1920x1080 is not possible) =====
 async function startCamera(deviceId) {
   const myStart = ++startCounter;
   stopCamera(false);
@@ -359,6 +506,7 @@ async function startCamera(deviceId) {
   // Watch for the camera disappearing (e.g. cable unplugged)
   track.onended = () => {
     log('Video track ENDED (cable unplugged, camera switched off, or taken by another app).', 'err');
+    if (session) session.cancelled = true;
     stopCamera(false);
     showPlaceholder('Camera disconnected. Reconnect it, then tap “Start camera”.', true);
   };
@@ -394,7 +542,7 @@ async function startCamera(deviceId) {
   await refreshCameraList(s.deviceId);
 }
 
-// ===== 9. STOP THE CAMERA =====
+// ===== 10. STOP THE CAMERA =====
 function stopCamera(byUser) {
   frameCounterId++; // stops the frame counter
   if (stream) {
@@ -413,7 +561,7 @@ function stopCamera(byUser) {
   setRunning(false);
 }
 
-// ===== 10. BUTTONS AND DROP-DOWN =====
+// ===== 11. BUTTONS AND DROP-DOWN =====
 ui.start.addEventListener('click', () => startCamera(ui.select.value || undefined));
 
 ui.stop.addEventListener('click', () => {
@@ -432,7 +580,7 @@ ui.mirror.addEventListener('click', () => {
   ui.video.classList.toggle('mirrored', on);
   ui.mirror.setAttribute('aria-pressed', String(on));
   ui.mirror.textContent = on ? 'Mirror: On' : 'Mirror: Off';
-  log(`Mirror preview ${on ? 'ON' : 'OFF'} (captured photos are always saved un-mirrored).`);
+  log(`Mirror preview ${on ? 'ON' : 'OFF'} (saved photos are always un-mirrored).`);
 });
 
 // Re-list cameras whenever one is plugged in or removed
@@ -459,45 +607,118 @@ ui.video.addEventListener('resize', () => {
 // Log when the page is hidden (Safari may pause the camera in the background)
 document.addEventListener('visibilitychange', () => log(`Page is now ${document.visibilityState}.`));
 
-// ===== 11. CAPTURE A STILL PHOTO AT FULL CAMERA RESOLUTION =====
-// Builds a name like booth-test-20261217-143005.jpg from the current time
+// ===== 12. PHOTO SESSION: COUNTDOWN, TAKE EACH PHOTO, BUILD THE COLLAGE =====
+// Builds a time stamp like 20261217-143005 for file names
 function fileStamp(d) {
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
-ui.capture.addEventListener('click', () => {
-  const w = ui.video.videoWidth;
-  const h = ui.video.videoHeight;
-  if (!stream || !w || !h) {
-    log('Capture failed: no video frame available yet.', 'err');
-    return;
-  }
-
-  // Draw the current frame onto an invisible canvas of the same size
+// Copies the current video frame at the camera's full resolution
+function grabFrame() {
+  const w = ui.video.videoWidth, h = ui.video.videoHeight;
+  if (!stream || !w || !h) return null;
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
   canvas.getContext('2d').drawImage(ui.video, 0, 0, w, h);
-  photoName = `booth-test-${fileStamp(new Date())}.jpg`;
+  return canvas;
+}
 
-  // Turn the canvas into a JPEG (quality 0.92) kept in memory only
-  canvas.toBlob((blob) => {
-    canvas.width = canvas.height = 0; // free the canvas memory
-    if (!blob) {
-      log('Capture failed: the browser could not create the JPEG.', 'err');
-      return;
+// Turns a canvas into a JPEG (quality 0.92), kept in memory only
+function toJpeg(canvas) {
+  return new Promise((resolve, reject) =>
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('the browser could not create the JPEG'))),
+      'image/jpeg', 0.92));
+}
+
+// Puts each photo into its spot in the template (cropped to fill it), then the frame on top
+function buildCollage(photos) {
+  const scale = Math.max(1, Math.min(3, MAX_OUTPUT_SIDE / Math.max(template.width, template.height)));
+  const out = document.createElement('canvas');
+  out.width = Math.round(template.width * scale);
+  out.height = Math.round(template.height * scale);
+  const ctx = out.getContext('2d');
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, 0, out.width, out.height);
+
+  const PAD = 4; // photo reaches slightly under the frame edge so no gap shows
+  template.slots.forEach((s, i) => {
+    const photo = photos[i];
+    const dx = (s.x - PAD) * scale, dy = (s.y - PAD) * scale;
+    const dw = (s.w + 2 * PAD) * scale, dh = (s.h + 2 * PAD) * scale;
+    // Crop the middle of the photo to the spot's shape (no stretching)
+    const fit = Math.max(dw / photo.width, dh / photo.height);
+    const sw = dw / fit, sh = dh / fit;
+    const sx = (photo.width - sw) / 2, sy = (photo.height - sh) / 2;
+    ctx.drawImage(photo, sx, sy, sw, sh, dx, dy, dw, dh);
+  });
+  ctx.drawImage(template.frame, 0, 0, out.width, out.height);
+  return out;
+}
+
+async function runSession() {
+  if (session || !stream) return;
+  ui.shot.classList.remove('open');
+  const count = photosPerSession();
+  const useTemplate = template.ready;
+  session = { cancelled: false };
+  const photos = [];
+  setSessionLock(true);
+  log(`Photo session started: ${count} photo(s), ${COUNTDOWN_SECONDS}-second countdown each.`);
+
+  try {
+    for (let i = 0; i < count; i++) {
+      ui.countStep.textContent = count > 1 ? `Photo ${i + 1} of ${count}` : 'Get ready';
+      for (let n = COUNTDOWN_SECONDS; n > 0; n--) {
+        ui.countNumber.textContent = n;
+        await wait(1000);
+        if (session.cancelled) throw new Error('cancelled');
+      }
+      ui.countNumber.textContent = '';
+      const frame = grabFrame();
+      if (!frame) throw new Error('no video frame available');
+      photos.push(frame);
+      ui.flash.classList.remove('go');
+      void ui.flash.offsetWidth; // restart the flash animation
+      ui.flash.classList.add('go');
+      log(`Photo ${i + 1} of ${count} taken: ${frame.width}x${frame.height} px.`, 'ok');
+      if (i < count - 1) {
+        ui.countStep.textContent = `Photo ${i + 1} done ✓  Next one coming…`;
+        await wait(PAUSE_BETWEEN_MS);
+        if (session.cancelled) throw new Error('cancelled');
+      }
     }
+
+    ui.countStep.textContent = 'Making your picture…';
+    await wait(50); // let the screen update before the heavy work
+    const result = useTemplate ? buildCollage(photos) : photos[0];
+    const blob = await toJpeg(result);
+    photoName = `booth-${useTemplate ? 'collage' : 'photo'}-${fileStamp(new Date())}.jpg`;
     if (photoUrl) URL.revokeObjectURL(photoUrl);
     photoUrl = URL.createObjectURL(blob);
     ui.shotImg.src = photoUrl;
-    ui.shotMeta.textContent = `${w} × ${h} px · ${(blob.size / 1024 / 1024).toFixed(2)} MB · ${photoName}`;
+    ui.shotMeta.textContent =
+      `${result.width} × ${result.height} px · ${(blob.size / 1024 / 1024).toFixed(2)} MB · ${photoName}`;
     ui.shot.classList.add('open');
-    log(`Captured still: ${w}x${h} px, JPEG ${(blob.size / 1024).toFixed(0)} KB (in memory only).`, 'ok');
-  }, 'image/jpeg', 0.92);
-});
+    log(`Finished picture: ${result.width}x${result.height} px, JPEG ${(blob.size / 1024).toFixed(0)} KB (in memory only).`, 'ok');
+    if (result !== photos[0]) result.width = result.height = 0; // free memory
+  } catch (e) {
+    if (e.message === 'cancelled') log('Photo session cancelled.', 'warn');
+    else logError('Photo session failed', e);
+  } finally {
+    photos.forEach((c) => (c.width = c.height = 0)); // free memory
+    session = null;
+    setSessionLock(false);
+  }
+}
 
-// Saves the photo to the iPad (Safari asks first; it lands in Files > Downloads)
+ui.capture.addEventListener('click', runSession);
+ui.retake.addEventListener('click', () => { closePicture(); runSession(); });
+ui.cancel.addEventListener('click', () => { if (session) session.cancelled = true; });
+
+// Saves the picture to the iPad (Safari asks first; it lands in Files > Downloads)
 ui.download.addEventListener('click', () => {
   if (!photoUrl) return;
   const link = document.createElement('a');
@@ -509,15 +730,16 @@ ui.download.addEventListener('click', () => {
   log(`Download requested: ${photoName}`);
 });
 
-// Closes the photo view and forgets the photo
-ui.closeShot.addEventListener('click', () => {
+// Closes the picture view and forgets the picture
+function closePicture() {
   ui.shot.classList.remove('open');
   ui.shotImg.removeAttribute('src');
   if (photoUrl) URL.revokeObjectURL(photoUrl);
   photoUrl = null;
-});
+}
+ui.closeShot.addEventListener('click', closePicture);
 
-// ===== 12. COPY THE LOG TO THE CLIPBOARD =====
+// ===== 13. COPY THE LOG TO THE CLIPBOARD =====
 ui.copyLog.addEventListener('click', async () => {
   const text = Array.from(ui.log.children, (line) => line.textContent).join('\n');
   let copied = false;
@@ -541,8 +763,11 @@ ui.copyLog.addEventListener('click', async () => {
   setTimeout(() => (ui.copyLog.textContent = 'Copy log'), 1500);
 });
 
-// ===== 13. RELEASE THE CAMERA WHEN LEAVING THE PAGE =====
-window.addEventListener('pagehide', () => stopCamera(false));
+// ===== 14. RELEASE THE CAMERA WHEN LEAVING THE PAGE =====
+window.addEventListener('pagehide', () => {
+  if (session) session.cancelled = true;
+  stopCamera(false);
+});
 </script>
 </body>
 </html>
