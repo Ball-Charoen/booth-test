@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- Make the page fill the whole iPad screen (including the rounded corners) -->
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Ask search engines not to list this test page -->
+<meta name="robots" content="noindex">
+<title>Booth camera test</title>
+<style>
+  /* ===== COLOURS AND BASIC PAGE SETUP ===== */
+  :root {
+    --bg: #111; --panel: #1c1c1e; --text: #f2f2f2; --muted: #a0a0a5;
+    --accent: #0a84ff; --good: #30d158; --bad: #ff453a; --warn: #ffd60a;
+    --btn-h: 56px; /* minimum height of every button (touch friendly) */
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    -webkit-text-size-adjust: 100%;
+  }
+  /* The page is one column: toolbar on top, preview in the middle, log at the bottom */
+  body {
+    display: flex; flex-direction: column;
+    height: 100vh; height: 100dvh; overflow: hidden;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right)
+             env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  button, select { font: inherit; color: inherit; touch-action: manipulation; }
+
+  /* ===== WARNING BANNER (shown only when the page is not on HTTPS) ===== */
+  .banner {
+    background: var(--bad); color: #fff; padding: 16px 20px;
+    font-size: 18px; font-weight: 600;
+  }
+
+  /* ===== TOP TOOLBAR WITH THE BIG BUTTONS ===== */
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+    padding: 10px; background: var(--panel);
+  }
+  button {
+    min-height: var(--btn-h); padding: 0 20px; border: 0; border-radius: 14px;
+    background: #3a3a3c; font-weight: 600; cursor: pointer;
+  }
+  button:active { filter: brightness(1.3); }
+  button:disabled { opacity: .35; }
+  button.primary { background: var(--accent); color: #fff; font-size: 20px; padding: 0 28px; }
+  button.capture { background: var(--good); color: #000; font-size: 20px; padding: 0 36px; }
+  button[aria-pressed="true"] { background: var(--warn); color: #000; }
+  select {
+    min-height: var(--btn-h); flex: 1 1 260px; min-width: 0; padding: 0 44px 0 14px;
+    border-radius: 14px; border: 1px solid #48484a; background-color: #2c2c2e; font-size: 17px;
+    -webkit-appearance: none; appearance: none;
+    /* small drop-down arrow drawn inline (no external file) */
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='9'%3E%3Cpath d='M1 1l6 6 6-6' stroke='%23ccc' stroke-width='2' fill='none'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 16px center;
+  }
+
+  /* ===== LIVE PREVIEW AREA ===== */
+  .stage { position: relative; flex: 1 1 auto; min-height: 0; background: #000; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
+  video.mirrored { transform: scaleX(-1); }   /* mirror = flip left/right */
+  .readout {
+    position: absolute; left: 10px; top: 10px; max-width: calc(100% - 20px);
+    background: rgba(0,0,0,.65); padding: 8px 12px; border-radius: 10px;
+    font: 14px/1.4 ui-monospace, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere;
+    pointer-events: none;
+  }
+  .placeholder {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    text-align: center; padding: 24px; color: var(--muted); font-size: 20px;
+  }
+  .placeholder.error { color: var(--bad); }
+
+  /* ===== CAPTURED PHOTO VIEW (covers the preview) ===== */
+  .shot {
+    position: absolute; inset: 0; background: rgba(0,0,0,.94);
+    display: none; flex-direction: column; align-items: center; gap: 12px; padding: 16px;
+  }
+  .shot.open { display: flex; }
+  .shot img { flex: 1 1 auto; width: 100%; height: 0; min-height: 0; object-fit: contain; }
+  .shot .meta { font: 15px/1.4 ui-monospace, Menlo, monospace; text-align: center; }
+  .shot .row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+
+  /* ===== LOG PANEL AT THE BOTTOM ===== */
+  .logbar { display: flex; align-items: center; gap: 12px; padding: 6px 10px; background: var(--panel); }
+  .logbar .muted { color: var(--muted); font-size: 14px; }
+  .logbar button { margin-left: auto; }
+  .log {
+    height: 22vh; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    margin: 0; padding: 8px 10px; background: #000; border-top: 1px solid #333;
+    font: 13px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-break: break-word;
+  }
+  .log .err { color: var(--bad); }
+  .log .warn { color: var(--warn); }
+  .log .ok { color: var(--good); }
+  @media (orientation: portrait) { .log { height: 26vh; } }
+</style>
+</head>
+<body>
+
+<!-- Shown only if the browser refuses camera access because the page is not on HTTPS -->
+<div id="httpsWarning" class="banner" hidden></div>
+
+<!-- Toolbar: start/stop, camera picker, mirror switch, capture -->
+<header class="toolbar">
+  <button id="startBtn" class="primary">Start camera</button>
+  <button id="stopBtn" disabled>Stop</button>
+  <select id="cameraSelect" aria-label="Choose camera" disabled>
+    <option value="">Cameras appear after you start</option>
+  </select>
+  <button id="mirrorBtn" aria-pressed="false">Mirror: Off</button>
+  <button id="captureBtn" class="capture" disabled>Capture</button>
+</header>
+
+<!-- Live preview, info box, and the captured-photo view -->
+<main class="stage">
+  <video id="preview" autoplay playsinline muted></video>
+  <div id="placeholder" class="placeholder">Tap “Start camera”.<br>Safari will then ask for camera permission.</div>
+  <div id="info" class="readout" hidden></div>
+
+  <section id="shot" class="shot" aria-label="Captured photo">
+    <img id="shotImg" alt="Captured still photo">
+    <div id="shotMeta" class="meta"></div>
+    <div class="row">
+      <button id="downloadBtn" class="primary">Download JPEG</button>
+      <button id="closeShotBtn">Close</button>
+    </div>
+  </section>
+</main>
+
+<!-- Log panel -->
+<footer>
+  <div class="logbar">
+    <strong>Log</strong>
+    <span class="muted">stays on this iPad only</span>
+    <button id="copyLogBtn">Copy log</button>
+  </div>
+  <div id="log" class="log" role="log" aria-live="polite"></div>
+</footer>
+
+<script>
+'use strict';
+/*
+  PRIVACY NOTE
+  This page never uploads, sends or stores any image. Photos live only in the
+  browser's memory until you close them or leave the page. There are no
+  external scripts, fonts, analytics or network requests of any kind.
+*/
+
+// ===== 1. GRAB THE PARTS OF THE PAGE WE WILL CONTROL =====
+const $ = (id) => document.getElementById(id);
+const ui = {
+  start: $('startBtn'), stop: $('stopBtn'), select: $('cameraSelect'),
+  mirror: $('mirrorBtn'), capture: $('captureBtn'), video: $('preview'),
+  placeholder: $('placeholder'), info: $('info'), httpsWarning: $('httpsWarning'),
+  shot: $('shot'), shotImg: $('shotImg'), shotMeta: $('shotMeta'),
+  download: $('downloadBtn'), closeShot: $('closeShotBtn'),
+  log: $('log'), copyLog: $('copyLogBtn'),
+};
+
+// ===== 2. THINGS THE PAGE REMEMBERS WHILE IT RUNS =====
+let stream = null;        // the live camera feed
+let track = null;         // the video part of that feed
+let startCounter = 0;     // helps ignore an old request if you switch cameras quickly
+let photoUrl = null;      // in-memory address of the last captured photo
+let photoName = '';       // file name used when downloading
+let frameCount = 0;       // frames counted in the last second (measured FPS)
+let measuredFps = null;
+let frameCounterId = 0;
+let lastSize = '';        // last known picture size, to spot changes
+
+// ===== 3. THE LOG: WRITES A TIME-STAMPED LINE TO THE PANEL =====
+function log(message, level = 'info') {
+  const now = new Date();
+  const time = now.toTimeString().slice(0, 8) + '.' + String(now.getMilliseconds()).padStart(3, '0');
+  const line = document.createElement('div');
+  line.className = level;
+  line.textContent = `[${time}] ${message}`;
+  // Only auto-scroll if you are already looking at the newest lines
+  const atBottom = ui.log.scrollHeight - ui.log.scrollTop - ui.log.clientHeight < 40;
+  ui.log.appendChild(line);
+  if (atBottom) ui.log.scrollTop = ui.log.scrollHeight;
+  (level === 'err' ? console.error : console.log)(message);
+}
+
+// Plain-language hints for the most common camera errors
+const ERROR_HINTS = {
+  NotAllowedError: 'Camera permission was refused. On the iPad open Settings > Safari > Camera (iPadOS 18+: Settings > Apps > Safari > Camera), choose Ask or Allow, then reload this page.',
+  NotFoundError: 'No matching camera found. Check the cable and that the camera is in USB Streaming mode.',
+  NotReadableError: 'The camera exists but could not be opened. Another app or tab may be using it, or the camera is not streaming yet.',
+  OverconstrainedError: 'The camera cannot provide the requested settings.',
+  AbortError: 'Starting the camera was interrupted. Try again.',
+  SecurityError: 'Camera blocked for security reasons. The page must be opened over HTTPS.',
+  TypeError: 'The request was rejected (often because the page is not on HTTPS).',
+};
+
+// Writes an error (name + message) and a hint to the log
+function logError(context, error) {
+  const name = (error && error.name) || 'Error';
+  const message = (error && error.message) || String(error);
+  const extra = error && error.constraint ? ` (constraint: ${error.constraint})` : '';
+  log(`${context}: ${name}: ${message}${extra}`, 'err');
+  if (ERROR_HINTS[name]) log(`  Hint: ${ERROR_HINTS[name]}`, 'warn');
+}
+
+// Shortens long IDs so the log stays readable
+const shortId = (id) => (id ? id.slice(0, 8) + '…' : '(none)');
+
+// ===== 4. CHECK THE BROWSER CAN USE CAMERAS AT ALL (needs HTTPS) =====
+log(`Page loaded. Address: ${location.href.slice(0, 100)}`);
+log(`Secure context (HTTPS): ${window.isSecureContext ? 'yes' : 'NO'}`, window.isSecureContext ? 'ok' : 'err');
+log(`Browser: ${navigator.userAgent}`);
+
+const cameraApiAvailable = !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+if (!cameraApiAvailable) {
+  ui.httpsWarning.hidden = false;
+  ui.httpsWarning.textContent =
+    'Camera access is not available here. This page must be opened over HTTPS ' +
+    '(an address starting with https://) in Safari. Current address starts with ' + location.protocol + '//';
+  ui.start.disabled = true;
+  showPlaceholder('Camera not available: open this page over HTTPS.', true);
+  log('navigator.mediaDevices is undefined: the page must be opened over HTTPS.', 'err');
+}
+
+// ===== 5. SMALL HELPERS FOR THE SCREEN =====
+function showPlaceholder(text, isError = false) {
+  ui.placeholder.innerHTML = '';
+  ui.placeholder.textContent = text;
+  ui.placeholder.classList.toggle('error', isError);
+  ui.placeholder.hidden = false;
+}
+
+// Turns buttons on/off depending on whether the camera is running
+function setRunning(running) {
+  ui.capture.disabled = !running;
+  ui.stop.disabled = !running;
+  ui.start.textContent = running ? 'Restart camera' : 'Start camera';
+  ui.info.hidden = !running;
+  if (running) ui.placeholder.hidden = true;
+}
+
+// Updates the info box over the preview
+function updateInfo() {
+  if (!track) return;
+  const s = track.getSettings();
+  const fps = typeof s.frameRate === 'number' ? s.frameRate.toFixed(2) : 'not reported';
+  ui.info.textContent =
+    `${track.label || 'Camera'}\n` +
+    `Settings: ${s.width ?? '?'} × ${s.height ?? '?'} px @ ${fps} fps\n` +
+    `Video element: ${ui.video.videoWidth} × ${ui.video.videoHeight} px\n` +
+    `Measured: ${measuredFps === null ? '…' : measuredFps + ' fps'}`;
+}
+
+// ===== 6. MEASURED FRAME RATE (counts real frames shown each second) =====
+function startFrameCounter() {
+  if (!('requestVideoFrameCallback' in HTMLVideoElement.prototype)) return;
+  const myId = ++frameCounterId;
+  const onFrame = () => {
+    if (myId !== frameCounterId) return; // an older counter: stop it
+    frameCount++;
+    ui.video.requestVideoFrameCallback(onFrame);
+  };
+  ui.video.requestVideoFrameCallback(onFrame);
+}
+setInterval(() => {
+  if (!track) return;
+  measuredFps = frameCount;
+  frameCount = 0;
+  updateInfo();
+}, 1000);
+
+// ===== 7. LIST ALL CAMERAS IN THE DROP-DOWN =====
+async function refreshCameraList(selectedId) {
+  let cameras;
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    cameras = all.filter((d) => d.kind === 'videoinput');
+  } catch (e) {
+    logError('enumerateDevices failed', e);
+    return;
+  }
+
+  log(`Found ${cameras.length} video input device(s):`);
+  cameras.forEach((d, i) =>
+    log(`  #${i + 1} "${d.label || '(no name until permission is granted)'}" deviceId=${shortId(d.deviceId)}`));
+
+  // Rebuild the drop-down
+  const keep = selectedId || ui.select.value;
+  ui.select.innerHTML = '';
+  cameras.forEach((d, i) => ui.select.add(new Option(d.label || `Camera ${i + 1}`, d.deviceId)));
+  if (keep && cameras.some((d) => d.deviceId === keep)) {
+    ui.select.value = keep;
+  } else if (track) {
+    const match = cameras.find((d) => d.label && d.label === track.label);
+    if (match) ui.select.value = match.deviceId;
+  }
+  ui.select.disabled = cameras.length === 0;
+
+  // Point out anything that is not one of the iPad's own cameras
+  const builtIn = /front|back|rear|ultra wide|telephoto|desk view|facetime/i;
+  const external = cameras.filter((d) => d.label && !builtIn.test(d.label));
+  if (external.length) {
+    log(`Possible external camera(s): ${external.map((d) => `"${d.label}"`).join(', ')}. Pick it in the drop-down.`, 'ok');
+  } else if (cameras.some((d) => d.label)) {
+    log('Only built-in cameras are listed. Check the cable and that the camera is in USB Streaming mode.', 'warn');
+  }
+}
+
+// ===== 8. START THE CAMERA (with fall-back if 1920x1080 is not possible) =====
+async function startCamera(deviceId) {
+  const myStart = ++startCounter;
+  stopCamera(false);
+  ui.start.disabled = true;
+  ui.select.disabled = true;
+  showPlaceholder('Starting camera…');
+
+  const which = deviceId ? { deviceId: { exact: deviceId } } : {};
+  // Try these one after another until one works
+  const attempts = [
+    { name: 'ideal 1920x1080', video: { ...which, width: { ideal: 1920 }, height: { ideal: 1080 } } },
+    { name: 'camera default size (fallback)', video: { ...which } },
+  ];
+
+  let newStream = null;
+  for (const attempt of attempts) {
+    const constraints = { audio: false, video: attempt.video };
+    log(`Requesting camera (${attempt.name}): ${JSON.stringify(constraints)}`);
+    try {
+      newStream = await navigator.mediaDevices.getUserMedia(constraints);
+      break;
+    } catch (e) {
+      logError('getUserMedia failed', e);
+      // No point retrying when permission was refused
+      if (e.name === 'NotAllowedError' || e.name === 'SecurityError') break;
+    }
+  }
+
+  // If you switched cameras again while we were waiting, throw this one away
+  if (myStart !== startCounter) {
+    if (newStream) newStream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+
+  ui.start.disabled = !cameraApiAvailable;
+  if (!newStream) {
+    showPlaceholder('Could not start the camera. See the log below.', true);
+    ui.select.disabled = ui.select.options.length === 0 || !ui.select.options[0].value;
+    return;
+  }
+
+  stream = newStream;
+  track = stream.getVideoTracks()[0];
+  log(`Camera started: "${track.label}"`, 'ok');
+
+  // Watch for the camera disappearing (e.g. cable unplugged)
+  track.onended = () => {
+    log('Video track ENDED (cable unplugged, camera switched off, or taken by another app).', 'err');
+    stopCamera(false);
+    showPlaceholder('Camera disconnected. Reconnect it, then tap “Start camera”.', true);
+  };
+  track.onmute = () => log('Video track muted: no frames are arriving.', 'warn');
+  track.onunmute = () => log('Video track unmuted: frames are arriving again.', 'ok');
+
+  // Show the feed in the preview
+  ui.video.srcObject = stream;
+  try {
+    await ui.video.play();
+  } catch (e) {
+    logError('video.play() failed', e);
+  }
+  startFrameCounter();
+  setRunning(true);
+
+  // Report what the camera can do and what we actually got
+  if (typeof track.getCapabilities === 'function') {
+    try {
+      log(`Camera capabilities: ${JSON.stringify(track.getCapabilities())}`);
+    } catch (e) {
+      logError('getCapabilities failed', e);
+    }
+  }
+  const s = track.getSettings();
+  log(`Settings obtained: ${JSON.stringify(s)}`, 'ok');
+  if (s.width && s.height && (s.width < 1920 || s.height < 1080)) {
+    log(`Camera gives ${s.width}x${s.height}, lower than the requested 1920x1080 (camera limit, not an error).`, 'warn');
+  }
+  updateInfo();
+
+  // Now that permission is granted, camera names are visible
+  await refreshCameraList(s.deviceId);
+}
+
+// ===== 9. STOP THE CAMERA =====
+function stopCamera(byUser) {
+  frameCounterId++; // stops the frame counter
+  if (stream) {
+    stream.getTracks().forEach((t) => {
+      t.onended = t.onmute = t.onunmute = null;
+      t.stop();
+    });
+    if (byUser) log('Camera stopped.');
+  }
+  stream = null;
+  track = null;
+  measuredFps = null;
+  frameCount = 0;
+  ui.video.srcObject = null;
+  lastSize = '';
+  setRunning(false);
+}
+
+// ===== 10. BUTTONS AND DROP-DOWN =====
+ui.start.addEventListener('click', () => startCamera(ui.select.value || undefined));
+
+ui.stop.addEventListener('click', () => {
+  stopCamera(true);
+  showPlaceholder('Camera stopped. Tap “Start camera” to start again.');
+});
+
+ui.select.addEventListener('change', () => {
+  const label = ui.select.options[ui.select.selectedIndex].text;
+  log(`Switching to "${label}" (deviceId=${shortId(ui.select.value)})`);
+  startCamera(ui.select.value);
+});
+
+ui.mirror.addEventListener('click', () => {
+  const on = !ui.video.classList.contains('mirrored');
+  ui.video.classList.toggle('mirrored', on);
+  ui.mirror.setAttribute('aria-pressed', String(on));
+  ui.mirror.textContent = on ? 'Mirror: On' : 'Mirror: Off';
+  log(`Mirror preview ${on ? 'ON' : 'OFF'} (captured photos are always saved un-mirrored).`);
+});
+
+// Re-list cameras whenever one is plugged in or removed
+if (cameraApiAvailable) {
+  navigator.mediaDevices.addEventListener('devicechange', () => {
+    log('Device change detected (a camera was plugged in or removed).', 'warn');
+    refreshCameraList();
+  });
+}
+
+// Log when the picture size changes (some cameras switch resolution on the fly)
+ui.video.addEventListener('loadedmetadata', () => {
+  lastSize = `${ui.video.videoWidth}x${ui.video.videoHeight}`;
+  log(`Video element size: ${lastSize}`);
+});
+ui.video.addEventListener('resize', () => {
+  const size = `${ui.video.videoWidth}x${ui.video.videoHeight}`;
+  if (!track || !lastSize || size === lastSize) return;
+  lastSize = size;
+  log(`Video size changed to ${size}`, 'warn');
+  updateInfo();
+});
+
+// Log when the page is hidden (Safari may pause the camera in the background)
+document.addEventListener('visibilitychange', () => log(`Page is now ${document.visibilityState}.`));
+
+// ===== 11. CAPTURE A STILL PHOTO AT FULL CAMERA RESOLUTION =====
+// Builds a name like booth-test-20261217-143005.jpg from the current time
+function fileStamp(d) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+ui.capture.addEventListener('click', () => {
+  const w = ui.video.videoWidth;
+  const h = ui.video.videoHeight;
+  if (!stream || !w || !h) {
+    log('Capture failed: no video frame available yet.', 'err');
+    return;
+  }
+
+  // Draw the current frame onto an invisible canvas of the same size
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  canvas.getContext('2d').drawImage(ui.video, 0, 0, w, h);
+  photoName = `booth-test-${fileStamp(new Date())}.jpg`;
+
+  // Turn the canvas into a JPEG (quality 0.92) kept in memory only
+  canvas.toBlob((blob) => {
+    canvas.width = canvas.height = 0; // free the canvas memory
+    if (!blob) {
+      log('Capture failed: the browser could not create the JPEG.', 'err');
+      return;
+    }
+    if (photoUrl) URL.revokeObjectURL(photoUrl);
+    photoUrl = URL.createObjectURL(blob);
+    ui.shotImg.src = photoUrl;
+    ui.shotMeta.textContent = `${w} × ${h} px · ${(blob.size / 1024 / 1024).toFixed(2)} MB · ${photoName}`;
+    ui.shot.classList.add('open');
+    log(`Captured still: ${w}x${h} px, JPEG ${(blob.size / 1024).toFixed(0)} KB (in memory only).`, 'ok');
+  }, 'image/jpeg', 0.92);
+});
+
+// Saves the photo to the iPad (Safari asks first; it lands in Files > Downloads)
+ui.download.addEventListener('click', () => {
+  if (!photoUrl) return;
+  const link = document.createElement('a');
+  link.href = photoUrl;
+  link.download = photoName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  log(`Download requested: ${photoName}`);
+});
+
+// Closes the photo view and forgets the photo
+ui.closeShot.addEventListener('click', () => {
+  ui.shot.classList.remove('open');
+  ui.shotImg.removeAttribute('src');
+  if (photoUrl) URL.revokeObjectURL(photoUrl);
+  photoUrl = null;
+});
+
+// ===== 12. COPY THE LOG TO THE CLIPBOARD =====
+ui.copyLog.addEventListener('click', async () => {
+  const text = Array.from(ui.log.children, (line) => line.textContent).join('\n');
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    copied = true;
+  } catch (e) {
+    // Older fallback method
+    const box = document.createElement('textarea');
+    box.value = text;
+    box.setAttribute('readonly', '');
+    box.style.position = 'fixed';
+    box.style.opacity = '0';
+    document.body.appendChild(box);
+    box.select();
+    box.setSelectionRange(0, text.length);
+    try { copied = document.execCommand('copy'); } catch (_) { copied = false; }
+    box.remove();
+  }
+  ui.copyLog.textContent = copied ? 'Copied ✓' : 'Copy failed';
+  setTimeout(() => (ui.copyLog.textContent = 'Copy log'), 1500);
+});
+
+// ===== 13. RELEASE THE CAMERA WHEN LEAVING THE PAGE =====
+window.addEventListener('pagehide', () => stopCamera(false));
+</script>
+</body>
+</html>
